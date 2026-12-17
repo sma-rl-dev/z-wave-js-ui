@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "app": "z-wave-js-ui",
+  "theme": "Harbor View House - a small smart-home deployment",
+  "seed_command": "./tester-env seed",
+  "reset_command": "./tester-env reset && ./tester-env deploy && ./tester-env seed",
+  "verify_command": "./tester-env verify",
+  "seed_script": "tester-env-seed.mjs",
+  "credentials": {
+    "username": "admin",
+    "password": "zwave",
+    "note": "DEFAULT_USERNAME/DEFAULT_PASSWORD, auto-created on empty users.json; stable across resets"
+  },
+  "requirements": {
+    "login-gate": {
+      "status": "present",
+      "evidence": "Seeded settings.json has gateway.authEnabled=true, so the UI shows the deterministic login screen (admin / zwave). Verify asserts GET /api/auth-enabled data=true and that unauthenticated GET /api/settings is rejected."
+    },
+    "named-nodes": {
+      "status": "present",
+      "evidence": "Controller node 1 is 'Harbor View Controller' @ 'Utility Cupboard'; node 2 is 'Living Room Blind' @ 'Harbor View House' (setNodeName/setNodeLocation via socket API, persisted in store/nodes.json)."
+    },
+    "blind-scenes": {
+      "status": "present",
+      "evidence": "Scenes 1-3 'Evening Close', 'Morning Open', 'Away Mode', each with 2 Window Covering targetValue entries on node 2 (lift param 13: 0/99/0, slats param 23: 0/50/99), stored via _setScenes/_createScene/_addSceneValue into store/scenes.json. Verify asserts the exact scene array."
+    },
+    "smartstart-provisioning-entries": {
+      "status": "present",
+      "evidence": "Two pending entries with fixed DSKs: 'Harbor Front Door Lock' (Front Porch, Active, S2_AccessControl) and 'Harbor Terrace Multisensor' (Terrace, Inactive, S2_Authenticated), added via provisionSmartStartNode and persisted in the driver cache."
+    },
+    "user-code-slots": {
+      "status": "present",
+      "evidence": "Node 2 User Code CC slots 1 and 2 are Enabled with fixed codes 13579B / 2468AC (charset 0-9A-F per server_config.js), written via writeValue; slots 3-5 remain available/disabled. Visible in the node's Access Control section."
+    }
+  },
+  "determinism": {
+    "proof": "reset+deploy+seed run twice produced byte-identical stable-field snapshots (scenes array incl. ids/labels/values, node names/locations, provisioning entries incl. DSKs/status/security classes, user-code slots incl. codes/enabled flags); a second seed on the same volume converges to the identical snapshot; the seeded state also survives a plain stack restart.",
+    "snapshot_command": "docker exec tester-env-z-wave-js-ui node /tmp/tester-env-seed.mjs snapshot"
+  },
+  "known_nondeterministic_fields": [
+    "value lastUpdate timestamps in nodes.json / driver cache (never asserted)",
+    "driver statistics counters (never asserted)"
+  ]
+}

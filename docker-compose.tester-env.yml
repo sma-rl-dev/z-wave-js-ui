@@ -1,0 +1,58 @@
+# tester-env deployment overlay for Z-Wave JS UI (source build).
+#
+# Runs two services from ONE source-built image (docker/Dockerfile.tester-env):
+#   - mock-stick:   zwave-js mock-server (bin shipped by the zwave-js prod
+#                   dependency) serving the repo's server_config.js fake
+#                   network (node 2), listening on tcp://5555.
+#   - zwave-js-ui:  the UI + gateway, pointed at tcp://mock-stick:5555 through
+#                   a seeded store/settings.json (done by the tester-env CLI).
+#
+# All resource names are RUN_ID-suffixed by ./tester-env so parallel runs do
+# not collide. The image name is ${IMAGE_TAG:-tester-env-z-wave-js-ui:dev}
+# (content-addressed when driven by scripts/rl-env); RUN_ID never scopes it.
+
+services:
+  mock-stick:
+    image: ${IMAGE_NAME:-tester-env-z-wave-js-ui:dev}
+    container_name: ${MOCK_CONTAINER_NAME:-tester-env-z-wave-js-ui-mock}
+    command: ["node", "node_modules/zwave-js/bin/mock-server.cjs", "-c", "server_config.js"]
+    restart: "no"
+    networks:
+      - zwave
+    labels:
+      tester-env.project: ${TESTER_ENV_PROJECT:-tester-env}
+      tester-env.app: ${TESTER_ENV_APP:-z-wave-js-ui}
+      tester-env.scenario: ${TESTER_ENV_SCENARIO:-manual}
+      tester-env.run_id: ${TESTER_ENV_RUN_ID:-default}
+
+  zwave-js-ui:
+    image: ${IMAGE_NAME:-tester-env-z-wave-js-ui:dev}
+    container_name: ${CONTAINER_NAME:-tester-env-z-wave-js-ui}
+    environment:
+      TZ: UTC
+      PORT: 8091
+      SESSION_SECRET: ${SESSION_SECRET:-tester-env-zwavejsui-fixed-session-secret}
+      DEFAULT_USERNAME: ${DEFAULT_USERNAME:-admin}
+      DEFAULT_PASSWORD: ${DEFAULT_PASSWORD:-zwave}
+    ports:
+      - "${PORT:-8091}:8091"
+    volumes:
+      - store:/usr/src/app/store
+    depends_on:
+      - mock-stick
+    stop_signal: SIGINT
+    networks:
+      - zwave
+    labels:
+      tester-env.project: ${TESTER_ENV_PROJECT:-tester-env}
+      tester-env.app: ${TESTER_ENV_APP:-z-wave-js-ui}
+      tester-env.scenario: ${TESTER_ENV_SCENARIO:-manual}
+      tester-env.run_id: ${TESTER_ENV_RUN_ID:-default}
+
+networks:
+  zwave:
+    name: ${NETWORK_NAME:-z-wave-js-ui-tester-env}
+
+volumes:
+  store:
+    name: ${DATA_VOLUME:-z-wave-js-ui-data}

@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Z-Wave JS UI - Tester Environment CLI
+# Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+# Commands: deploy, seed, verify, reset, stop, logs, status, help
+#
+# Standalone:  ./tester-env deploy
+# Under scripts/rl-env: the runner exports IMAGE_TAG (content-addressed image
+# name), RUN_ID / TESTER_ENV_RUN_ID, PORT, TESTER_ENV_* labels and
+# TESTER_ENV_RUN_DIR. RUN_ID only scopes containers/volumes/network, never the
+# image name.
+
+RUN_ID="${TESTER_ENV_RUN_ID:-${RUN_ID:-default}}"
+PORT="${PORT:-8091}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.tester-env.yml"
+
+# IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+# (baseline, patch-set) combos share an image. Manual invocations get :dev.
+IMAGE_NAME="${IMAGE_TAG:-tester-env-z-wave-js-ui:dev}"
+
+# Deterministic credentials: auto-created when the user list is empty.
+ZUI_USERNAME="${DEFAULT_USERNAME:-admin}"
+ZUI_PASSWORD="${DEFAULT_PASSWORD:-zwave}"
+
+# Minimal seeded settings: merge with in-app defaults happens on load
+# (api/lib/jsonStore.ts). Points the driver at the compose DNS name of the
+# mock stick (upstream CI uses the same recipe with tcp://127.0.0.1:5555)
+# and enables gateway auth so the deterministic login screen (admin/zwave)
+# is part of the baseline.
+SETTINGS_JSON='{"zwave":{"port":"tcp://mock-stick:5555","enabled":true,"logLevel":"info","logEnabled":true},"gateway":{"authEnabled":true}}'
+
+# Seed/verify harness executed inside the running app container. Uses only
+# Node built-ins plus the socket.io client bundle the app itself ships.
+SEED_SCRIPT="${SCRIPT_DIR}/tester-env-seed.mjs"
+
+export TESTER_ENV_PROJECT="${TESTER_ENV_PROJECT:-tester-env}"
+export TESTER_ENV_APP="${TESTER_ENV_APP:-z-wave-js-ui}"
+export TESTER_ENV_SCENARIO="${TESTER_ENV_SCENARIO:-manual}"
+export TESTER_ENV_RUN_ID="${TESTER_ENV_RUN_ID:-${RUN_ID}}"
+
+sanitize() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_.-' '-'
+}
+
+refresh_names() {
+    local suffix=""
+    if [[ "${RUN_ID}" != "default" && -n "${RUN_ID}" ]]; then
+        suffix="-$(sanitize "${RUN_ID}")"
+    fi
+    export CONTAINER_NAME="tester-env-z-wave-js-ui${suffix}"
+    export MOCK_CONTAINER_NAME="tester-env-z-wave-js-ui-mock${suffix}"
+    export DATA_VOLUME="z-wave-js-ui-data${suffix}"
+    export NETWORK_NAME="z-wave-js-ui-tester-env${suffix}"
+    export IMAGE_NAME
+    export PORT
+    COMPOSE_PROJECT_NAME="tester-env-z-wave-js-ui${suffix}"
+}
+
+compose() {
+    docker compose -f "${COMPOSE_FILE}" -p "${COMPOSE_PROJECT_NAME}" "$@"
+}
+
+# Exact status of a JSON API probe. NOTE: html-accepting GETs (Accept: */* or
+# text/html) hit the SPA history fallback which 301-appends a trailing slash,
+# so API probes must send 'Accept: application/json'. The overall /health
+# endpoint reports mqtt AND zwave, and MQTT is intentionally disabled here, so
+# /health/zwave is the driver-readiness probe.
+probe_json() {
+    curl -s -o /dev/null -w '%{http_code}' \
+        -H 'Accept: application/json' "$1"
+}
+
+wait_healthy() {
+    local url="http://localhost:${PORT}"
+    echo "==> Waiting for ${url} (UI up + zwave driver connected to mock stick, up to 120s)..."
+    local i
+    for ((i = 1; i <= 60; i++)); do
+        if [[ "$(probe_json "${url}/health/zwave")" == "200" ]]; then
+            echo "    zwave driver: ready"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "!! App did not become healthy in time. Recent logs:"
+    docker logs --tail 40 "${CONTAINER_NAME}" 2>&1 || true
+    return 1
+}
+
+# Writes the deterministic base settings.json (driver -> mock stick, auth on)
+# into the data volume. Call while the app container is stopped or before the
+# first start; the app merges its defaults on load.
+write_settings_json() {
+    docker run --rm \
+        -v "${DATA_VOLUME}:/usr/src/app/store" \
+        -e ZUI_SETTINGS_JSON="${SETTINGS_JSON}" \
+        "${IMAGE_NAME}" \
+        sh -c 'mkdir -p /usr/src/app/store && printf %s "$ZUI_SETTINGS_JSON" > /usr/src/app/store/settings.json'
+}
+
+# Exit code 0 when the volume's settings.json has gateway.authEnabled = true.
+auth_is_enabled_on_volume() {
+    docker run --rm \
+        -v "${DATA_VOLUME}:/usr/src/app/store" \
+        --entrypoint node "${IMAGE_NAME}" \
+        -e 'const fs=require("fs");let s={};try{s=JSON.parse(fs.readFileSync("/usr/src/app/store/settings.json","utf8"))}catch{};process.exit(s.gateway&&s.gateway.authEnabled===true?0:1)' \
+        >/dev/null 2>&1
+}
+
+# Copies tester-env-seed.mjs into the running app container and runs it in the
+# given mode (seed|verify|snapshot). Exit code of the script propagates.
+run_seed_script() {
+    local mode="$1"
+    docker cp "${SEED_SCRIPT}" "${CONTAINER_NAME}:/tmp/tester-env-seed.mjs" >/dev/null
+    docker exec \
+        -e ZUI_USERNAME="${ZUI_USERNAME}" \
+        -e ZUI_PASSWORD="${ZUI_PASSWORD}" \
+        "${CONTAINER_NAME}" \
+        node /tmp/tester-env-seed.mjs "${mode}"
+}
+
+cmd_deploy() {
+    echo "==> Building Docker image ${IMAGE_NAME} (source build, deps layer cached)..."
+    docker build \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        --label "tester-env.run_id=${TESTER_ENV_RUN_ID}" \
+        -f "${SCRIPT_DIR}/docker/Dockerfile.tester-env" \
+        -t "${IMAGE_NAME}" \
+        "${SCRIPT_DIR}"
+
+    echo "==> Creating data volume ${DATA_VOLUME}..."
+    docker volume create \
+        --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+        --label "tester-env.app=${TESTER_ENV_APP}" \
+        --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+        --label "tester-env.run_id=${TESTER_ENV_RUN_ID}" \
+        "${DATA_VOLUME}" >/dev/null
+
+    echo "==> Seeding store/settings.json (zwave -> tcp://mock-stick:5555, enabled; gateway auth on)..."
+    write_settings_json
+
+    echo "==> Starting stack (zwave-js-ui + mock-stick) on port ${PORT}..."
+    compose up -d --no-build
+
+    wait_healthy
+
+    echo "==> Deployment complete."
+    echo "    Local URL:          http://localhost:${PORT}"
+    echo "    Browser MCP URL:    http://host.docker.internal:${PORT}/"
+    echo "    Credentials:        ${ZUI_USERNAME} / ${ZUI_PASSWORD}"
+    echo "    Containers:         ${CONTAINER_NAME}, ${MOCK_CONTAINER_NAME} (volume: ${DATA_VOLUME})"
+}
+
+cmd_seed() {
+    echo "==> Seeding deterministic 'Harbor View House' state (small smart-home deployment)..."
+    if [[ "$(docker ps --filter "name=${CONTAINER_NAME}" --format '{{.Status}}')" != Up* ]]; then
+        echo "!! App container ${CONTAINER_NAME} is not running. Run './tester-env deploy' first."
+        exit 1
+    fi
+
+    # Converge base settings if the volume predates auth being enabled.
+    if ! auth_is_enabled_on_volume; then
+        echo "==> settings.json lacks gateway.authEnabled=true; converging (stack restart)..."
+        compose stop zwave-js-ui >/dev/null
+        write_settings_json
+        compose up -d --no-build >/dev/null
+        wait_healthy
+    fi
+
+    # App-level seed through the app's own socket API (scenes, node names,
+    # Smart Start provisioning list, user-code slots). Idempotent.
+    if ! run_seed_script seed; then
+        echo "!! Seed harness failed."
+        exit 1
+    fi
+    echo "==> Seed complete. Reruns converge to the same state (deterministic)."
+}
+
+cmd_verify() {
+    local failures=0
+    local url="http://localhost:${PORT}"
+
+    echo "==> Verifying UI responds at ${url}/ ..."
+    [[ "$(curl -s -o /dev/null -w '%{http_code}' "${url}/")" == "200" ]] \
+        || { echo "!! UI root did not return 200"; failures=$((failures + 1)); }
+
+    echo "==> Verifying /health/zwave (requires driver connected to mock stick; MQTT is disabled so /health stays 500)..."
+    [[ "$(probe_json "${url}/health/zwave")" == "200" ]] \
+        && echo "    zwave driver: ready" \
+        || { echo "!! /health/zwave not Ok - driver may not be connected"; failures=$((failures + 1)); }
+
+    echo "==> Verifying auth is enabled (GET /api/auth-enabled)..."
+    local auth_enabled
+    auth_enabled="$(curl -fsSL -H 'Accept: application/json' "${url}/api/auth-enabled" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("data"))' 2>/dev/null || true)"
+    if [[ "${auth_enabled}" == "True" ]]; then
+        echo "    auth enabled: yes (login screen with ${ZUI_USERNAME}/${ZUI_PASSWORD})"
+    else
+        echo "!! Auth is not enabled (data=${auth_enabled}); expected the deterministic login gate"
+        failures=$((failures + 1))
+    fi
+
+    echo "==> Verifying unauthenticated API access is rejected (auth gate)..."
+    local unauth
+    unauth="$(curl -s -H 'Accept: application/json' "${url}/api/settings" \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("success"))' 2>/dev/null || true)"
+    if [[ "${unauth}" == "False" ]]; then
+        echo "    unauthenticated /api/settings: rejected"
+    else
+        echo "!! Unauthenticated /api/settings was not rejected (success=${unauth})"
+        failures=$((failures + 1))
+    fi
+
+    echo "==> Verifying admin credentials (${ZUI_USERNAME}/${ZUI_PASSWORD}) via POST /api/authenticate..."
+    local token
+    token="$(curl -fsSL -X POST "${url}/api/authenticate" \
+        -H 'Content-Type: application/json' \
+        -d "{\"username\":\"${ZUI_USERNAME}\",\"password\":\"${ZUI_PASSWORD}\"}" \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("user",{}).get("token","") if d.get("success") else "")' 2>/dev/null || true)"
+    if [[ -n "${token}" ]]; then
+        echo "    authenticate: token issued"
+    else
+        echo "!! /api/authenticate failed for admin/zwave"
+        failures=$((failures + 1))
+    fi
+
+    echo "==> Verifying seeded settings via GET /api/settings (authenticated)..."
+    if [[ -n "${token}" ]]; then
+        local zwave_port
+        zwave_port="$(curl -fsSL "${url}/api/settings" \
+            -H "Authorization: Bearer ${token}" -H 'Accept: application/json' \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin).get("settings",{}).get("zwave",{}).get("port",""))' 2>/dev/null || true)"
+        if [[ "${zwave_port}" == "tcp://mock-stick:5555" ]]; then
+            echo "    settings.zwave.port: ${zwave_port}"
+        else
+            echo "!! settings.zwave.port is '${zwave_port}', expected tcp://mock-stick:5555"
+            failures=$((failures + 1))
+        fi
+    fi
+
+    echo "==> Verifying seeded app state via socket API (in-container harness)..."
+    if ! run_seed_script verify; then
+        failures=$((failures + 1))
+    fi
+
+    if [[ ${failures} -gt 0 ]]; then
+        echo "!! Verify FAILED (${failures} check(s))."
+        exit 1
+    fi
+    echo "==> Verify OK."
+}
+
+cmd_reset() {
+    echo "==> Resetting: stopping containers, removing volume ${DATA_VOLUME} (image kept)..."
+    compose down -v --remove-orphans
+    echo "==> Reset complete. Run 'deploy' for a fresh deterministic state."
+}
+
+cmd_stop() {
+    echo "==> Stopping containers (data volume preserved)..."
+    compose stop
+    echo "==> Stopped."
+}
+
+cmd_logs() {
+    compose logs -f --tail 100 zwave-js-ui mock-stick
+}
+
+cmd_status() {
+    echo "Image:      ${IMAGE_NAME}"
+    echo "Run ID:     ${RUN_ID}"
+    local app_state mock_state
+    app_state="$(docker ps -a --filter "name=${CONTAINER_NAME}" --format '{{.Status}}')"
+    mock_state="$(docker ps -a --filter "name=${MOCK_CONTAINER_NAME}" --format '{{.Status}}')"
+    echo "UI:         ${CONTAINER_NAME} ${app_state:-NOT CREATED}"
+    echo "Mock stick: ${MOCK_CONTAINER_NAME} ${mock_state:-NOT CREATED}"
+    echo "Volume:     ${DATA_VOLUME}"
+    if [[ -n "${app_state}" && "${app_state}" == Up* ]]; then
+        echo "URL:        http://localhost:${PORT}  (browser MCP: http://host.docker.internal:${PORT}/)"
+        if [[ "$(probe_json "http://localhost:${PORT}/health/zwave")" == "200" ]]; then
+            echo "Health:     Ok (zwave driver connected to mock stick)"
+        else
+            echo "Health:     not ready yet"
+        fi
+    else
+        echo "Status:     NOT RUNNING"
+    fi
+}
+
+cmd_help() {
+    cat <<EOF
+Z-Wave JS UI - Tester Environment CLI
+
+Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+
+Commands:
+  deploy    Build image from source, seed settings.json, start UI + mock-stick
+  seed      Converge the deterministic 'Harbor View House' seed state
+            (3 scenes, node names, 2 Smart Start entries, 2 user-code slots);
+            idempotent; enables gateway auth if the volume predates it
+  verify    UI 200, /health/zwave, auth gate + login, seeded state assertions
+  reset     Stop and remove containers, network and data volume (image kept)
+  stop      Stop containers (preserves data)
+  logs      Tail UI + mock-stick logs
+  status    Show container status, URL and health
+  help      Show this help message
+
+Options:
+  --run-id <id>   Isolate containers, network and volume names (default: default)
+  --port <port>   Host port bound to container port 8091 (default: 8091)
+
+Environment (set by scripts/rl-env):
+  IMAGE_TAG            Content-addressed image name (default: tester-env-z-wave-js-ui:dev)
+  RUN_ID / TESTER_ENV_RUN_ID   Run scope for containers, network and volume
+  PORT                 Host port
+  TESTER_ENV_RUN_DIR   Run directory (informational; this stack is fully containerised)
+
+Typical workflow:
+  ./tester-env deploy
+  ./tester-env seed
+  ./tester-env verify
+  ./tester-env reset
+
+Credentials: admin / zwave (DEFAULT_USERNAME/DEFAULT_PASSWORD, auto-created);
+gateway auth is enabled by the seeded settings, so the UI shows a login screen.
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+
+    local arg
+    while [[ $# -gt 0 ]]; do
+        arg="$1"
+        case "${arg}" in
+            --run-id)
+                RUN_ID="${2:?--run-id requires a value}"
+                shift 2
+                ;;
+            --port)
+                PORT="${2:?--port requires a value}"
+                shift 2
+                ;;
+            --help|-h)
+                cmd="help"
+                shift
+                ;;
+            *)
+                echo "Error: unknown option ${arg}" >&2
+                exit 1
+                ;;
+        esac
+    done
+
+    refresh_names
+
+    case "${cmd}" in
+        deploy) cmd_deploy ;;
+        seed) cmd_seed ;;
+        verify) cmd_verify ;;
+        reset) cmd_reset ;;
+        stop) cmd_stop ;;
+        logs) cmd_logs ;;
+        status) cmd_status ;;
+        help|--help|-h) cmd_help ;;
+        *)
+            echo "Error: unknown command '${cmd}' (try: ./tester-env help)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
