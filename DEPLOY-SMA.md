@@ -119,3 +119,33 @@ stable-field snapshots across two full cycles, and byte-identical
 - Right after a fresh deploy the mock node is still interviewing for a few
   seconds; the seed harness waits for node 2 `ready` + interview `Complete`
   before writing (writes sent during the interview are queued and land late).
+
+## Evidence log (SMA acceptance, 2026-12-17)
+
+- **Source build** (v11.28.0, `5cdea4259bd925ba84a09ceae69d13b8b0699ea7`):
+  cold build ~89 s, no-change rebuild 12 s, one-file Vue mutation rebuild
+  12.8 s; image 288 MB; `reset` 12 s, `reset + deploy` 23 s.
+- **Browser smoke** (vision run, port 8091): control panel lists the 2 fake
+  nodes; scene "Evening Close" created through the Scenes UI, green toast,
+  persisted across reload; settings tabs render.
+- **Deterministic seed** ("Harbor View House"): two full
+  `reset -> deploy -> seed -> verify` cycles produced byte-identical
+  stable-field snapshots; a second `seed` on the same volume converges to the
+  identical snapshot.
+- **Browser seed verification** (auth enabled): login screen -> admin/zwave ->
+  Control Panel shows both named nodes with locations; Scenes page lists
+  Evening Close / Morning Open / Away Mode; Smart Start lists Harbor Front
+  Door Lock (Active) + Harbor Terrace Multisensor (Inactive); node 2 USERS
+  tab shows enabled user-code slots; Settings > General shows auth ON.
+- **Fork-path proof** (from the `apps/z-wave-js-ui` submodule checkout of
+  `https://github.com/sma-rl-dev/z-wave-js-ui.git`, branch
+  `tester-env-baseline`, tooling commit `90c87880f1c39ee233e84a43113a9a8777b9090b`):
+  `RUN_ID=forkproof PORT=8093 ./tester-env reset -> deploy -> seed -> verify`
+  all exited 0 — containers `tester-env-z-wave-js-ui-forkproof` +
+  `tester-env-z-wave-js-ui-mock-forkproof`, volume
+  `z-wave-js-ui-data-forkproof`, UI 200 on port 8093, `/version` reported
+  `appVersion 11.28.0 / zwavejs 15.34.1`, verify asserted the full seed
+  (scenes, node names/locations, Smart Start entries, user codes) — then
+  `RUN_ID=forkproof PORT=8093 ./tester-env reset` removed only the forkproof
+  containers/volume/network (leftovers confirmed absent; the default 8091
+  stack untouched).
